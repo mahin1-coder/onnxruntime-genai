@@ -15,6 +15,7 @@ The IR presents model structure and tensors through a consistent set of Python o
 ## Loaders
 
 - `gguf.py` maps GGUF tensors and metadata to the common model structure.
+- `gguf_packed.py` indexes GGUF byte ranges for packed weights, including PTQ1_0. The Bonsai exporter uses it to validate the packed row width and reference the source file directly. It does not enable packed checkpoints in the general builder CLI.
 - `resolver.py` resolves URI model sources (e.g. `oci://`) to local paths by scheme. Other inputs pass through unchanged.
 - `llmman.py` pulls `oci://` (CNCF ModelPack) sources through a running `llmman serve` daemon, for `resolver.py`.
 - `base.py` defines the shared quantized-model IR and base loading, unpacking, and repacking behavior.

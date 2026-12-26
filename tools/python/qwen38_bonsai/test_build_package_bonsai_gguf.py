@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT License.
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,9 @@ from onnx import TensorProto
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_package_bonsai_gguf import (
+    BonsaiGgufReader,
     ExternalBlobWriter,
+    build_cpu_embedding_onnx,
     build_model_onnx,
     build_mtp_onnx,
     export_package,
@@ -164,6 +167,55 @@ def _make_bonsai_fixture(root: Path, *, with_mtp: bool = False, tied_output: boo
 
 
 class BonsaiExporterTest(unittest.TestCase):
+    def test_packed_embedding_references_original_gguf_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            name = b"token_embd.weight"
+            # GGUF v3, one PTQ1_0 matrix with two 28-byte blocks per row.
+            header = struct.pack("<4sIQQQ", b"GGUF", 3, 1, 0, len(name)) + name
+            header += struct.pack("<IQQIQ", 2, 256, 3, 143, 32)
+            offset = (len(header) + 31) // 32 * 32 + 32
+            payload = bytes(range(3 * 56))
+            path = root / "fixture.gguf"
+            path.write_bytes(header.ljust(offset, b"\0") + payload)
+            reader = BonsaiGgufReader(path)
+            build_cpu_embedding_onnx(reader, {"inverse_names": set()}, path.name, 256, 3, TensorProto.FLOAT16, root)
+            model_path = root / "embedding.onnx"
+            weight = onnx.load(model_path, load_external_data=False).graph.initializer[0]
+            self.assertEqual(weight.data_type, TensorProto.UINT8)
+            self.assertEqual(list(weight.dims), [3, 56])
+            self.assertFalse(weight.raw_data)
+            self.assertEqual(
+                {field.key: field.value for field in weight.external_data},
+                {"location": path.name, "offset": str(offset), "length": str(len(payload))},
+            )
+            self.assertEqual(onnx.load(model_path).graph.initializer[0].raw_data, payload)
+
+    def test_embedding_rejects_wrong_layout_with_same_byte_count(self):
+        for cpu_embed in (False, True):
+            with self.subTest(cpu_embed=cpu_embed), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                gr = _make_bonsai_fixture(root)
+                gr.tensors["token_embd.weight"]["dims"] = [256, 64]
+                with (
+                    unittest.mock.patch("build_package_bonsai_gguf.BonsaiGgufReader", return_value=gr),
+                    unittest.mock.patch("build_package_bonsai_gguf.copy_or_synthesize_tokenizer_assets"),
+                    self.assertRaisesRegex(ValueError, "token_embd.weight"),
+                ):
+                    export_package(gr.path, root / "out", copy_gguf=True, cpu_embed=cpu_embed)
+
+    def test_mtp_rejects_mismatched_packed_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gr = _make_bonsai_fixture(root, with_mtp=True)
+            gr.tensors["blk.2.attn_k.weight"]["n_bytes"] -= 1
+            with (
+                unittest.mock.patch("build_package_bonsai_gguf.BonsaiGgufReader", return_value=gr),
+                unittest.mock.patch("build_package_bonsai_gguf.copy_or_synthesize_tokenizer_assets"),
+                self.assertRaisesRegex(ValueError, "blk.2.attn_k.weight"),
+            ):
+                export_package(gr.path, root / "out", copy_gguf=True)
+
     def test_export_refuses_to_delete_gguf_in_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "package"

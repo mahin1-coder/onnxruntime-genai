@@ -39,7 +39,6 @@ import json
 import math
 import os
 import shutil
-import struct
 import sys
 import time
 from pathlib import Path
@@ -50,34 +49,13 @@ import onnx
 from onnx import TensorProto, helper
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src/python/py"))
+from models.loaders.gguf_packed import PackedGGUFReader as BonsaiGgufReader
+from models.loaders.gguf_packed import packed_matrix_layout
 from qwen4.package_paths import reject_output_overlap
 
 ALIGN_BYTES = 256
 PAGED_BLOCK_SIZE = 256
-
-GGML_BLOCK_SPECS: dict[int, tuple[int, int]] = {
-    0: (1, 4),  # F32
-    1: (1, 2),  # F16
-    2: (32, 18),  # Q4_0
-    6: (32, 22),  # Q5_0
-    8: (32, 34),  # Q8_0
-    11: (256, 110),  # Q3_K
-    12: (256, 144),  # Q4_K
-    13: (256, 176),  # Q5_K
-    14: (256, 210),  # Q6_K
-    16: (256, 66),  # IQ2_XXS
-    17: (256, 74),  # IQ2_XS
-    18: (256, 98),  # IQ3_XXS
-    19: (256, 50),  # IQ1_S
-    20: (32, 18),  # IQ4_NL
-    21: (256, 110),  # IQ3_S
-    22: (256, 82),  # IQ2_S
-    23: (256, 136),  # IQ4_XS
-    26: (1, 4),  # I32
-    30: (1, 2),  # BF16
-    42: (64, 18),  # Q2_0
-    143: (128, 28),  # PTQ1_0
-}
 
 # Added tokens in Qwen3.5/Qwen3.8 that carry `special: False` in HuggingFace `tokenizer.json`.
 _QWEN35_NON_SPECIAL_ADDED_TOKENS = frozenset(
@@ -194,159 +172,6 @@ class ExternalBlobWriter:
 
     def close(self) -> None:
         self._fh.close()
-
-
-class BonsaiGgufReader:
-    """Zero-dependency streaming reader for PrismML Bonsai / Qwen3.5 GGUF v3 files."""
-
-    def __init__(self, path: Path, *, read_tokenizer: bool = False) -> None:
-        self.path = Path(path).resolve()
-        self.metadata: dict[str, Any] = {}
-        self.tensors: dict[str, dict[str, Any]] = {}
-        self.data_start = 0
-        self._parse(read_tokenizer=read_tokenizer)
-
-    @staticmethod
-    def _read_str(f) -> str:
-        n = struct.unpack("<Q", f.read(8))[0]
-        return f.read(n).decode("utf-8", errors="replace")
-
-    @classmethod
-    def _read_val(cls, f, vt: int, skip_large: bool = False):
-        if vt == 0:
-            return struct.unpack("<B", f.read(1))[0]
-        if vt == 1:
-            return struct.unpack("<b", f.read(1))[0]
-        if vt == 2:
-            return struct.unpack("<H", f.read(2))[0]
-        if vt == 3:
-            return struct.unpack("<h", f.read(2))[0]
-        if vt == 4:
-            return struct.unpack("<I", f.read(4))[0]
-        if vt == 5:
-            return struct.unpack("<i", f.read(4))[0]
-        if vt == 6:
-            return struct.unpack("<f", f.read(4))[0]
-        if vt == 7:
-            return bool(struct.unpack("<B", f.read(1))[0])
-        if vt == 8:
-            return cls._read_str(f)
-        if vt == 9:
-            et = struct.unpack("<I", f.read(4))[0]
-            cnt = struct.unpack("<Q", f.read(8))[0]
-            if skip_large and cnt > 1024:
-                if et in (0, 1, 7):
-                    f.seek(cnt, 1)
-                elif et in (2, 3):
-                    f.seek(cnt * 2, 1)
-                elif et in (4, 5, 6):
-                    f.seek(cnt * 4, 1)
-                elif et in (10, 11, 12):
-                    f.seek(cnt * 8, 1)
-                elif et == 8:
-                    for _ in range(cnt):
-                        cls._read_str(f)
-                else:
-                    for _ in range(cnt):
-                        cls._read_val(f, et, skip_large=True)
-                return None
-            if et == 5:
-                return list(struct.unpack(f"<{cnt}i", f.read(4 * cnt)))
-            if et == 4:
-                return list(struct.unpack(f"<{cnt}I", f.read(4 * cnt)))
-            if et == 6:
-                return list(struct.unpack(f"<{cnt}f", f.read(4 * cnt)))
-            return [cls._read_val(f, et, skip_large=skip_large) for _ in range(cnt)]
-        if vt == 10:
-            return struct.unpack("<Q", f.read(8))[0]
-        if vt == 11:
-            return struct.unpack("<q", f.read(8))[0]
-        if vt == 12:
-            return struct.unpack("<d", f.read(8))[0]
-        raise ValueError(f"Unsupported GGUF value type {vt}")
-
-    @staticmethod
-    def _tensor_nbytes(ggml_type: int, dims: list[int]) -> int:
-        spec = GGML_BLOCK_SPECS.get(ggml_type)
-        if spec is None:
-            raise ValueError(f"Unsupported GGUF tensor type {ggml_type}")
-        block_elems, block_bytes = spec
-        if not dims:
-            raise ValueError("Tensor dims must be nonempty")
-        if dims[0] % block_elems != 0:
-            raise ValueError(f"GGUF dim[0]={dims[0]} not divisible by block_elems={block_elems} (type={ggml_type})")
-        n_elem = int(np.prod(dims, dtype=np.int64))
-        return (n_elem // block_elems) * block_bytes
-
-    def _parse(self, *, read_tokenizer: bool) -> None:
-        file_size = self.path.stat().st_size
-        with open(self.path, "rb") as f:
-            magic = f.read(4)
-            if magic != b"GGUF":
-                raise ValueError(f"{self.path} is not a GGUF file (magic={magic!r})")
-            version, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
-            if version < 2:
-                raise ValueError(f"Unsupported GGUF version {version}")
-            for _ in range(n_kv):
-                k = self._read_str(f)
-                vt = struct.unpack("<I", f.read(4))[0]
-                skip = (
-                    (not read_tokenizer)
-                    and k.startswith("tokenizer.ggml.")
-                    and k
-                    not in (
-                        "tokenizer.ggml.bos_token_id",
-                        "tokenizer.ggml.eos_token_id",
-                        "tokenizer.ggml.padding_token_id",
-                        "tokenizer.ggml.pre",
-                    )
-                )
-                v = self._read_val(f, vt, skip_large=skip)
-                if v is not None or not skip:
-                    self.metadata[k] = v
-
-            alignment = int(self.metadata.get("general.alignment", 32))
-            entries = []
-            for _ in range(n_tensors):
-                name = self._read_str(f)
-                nd = struct.unpack("<I", f.read(4))[0]
-                dims = [int(d) for d in struct.unpack(f"<{nd}Q", f.read(8 * nd))]
-                ggml_type = int(struct.unpack("<I", f.read(4))[0])
-                rel_off = int(struct.unpack("<Q", f.read(8))[0])
-                entries.append((name, dims, ggml_type, rel_off))
-
-            pos = f.tell()
-            self.data_start = (pos + alignment - 1) & ~(alignment - 1)
-            for name, dims, ggml_type, rel_off in entries:
-                n_bytes = self._tensor_nbytes(ggml_type, dims)
-                abs_off = self.data_start + rel_off
-                if abs_off + n_bytes > file_size:
-                    raise ValueError(f"Tensor {name} extends past EOF ({abs_off + n_bytes} > {file_size})")
-                self.tensors[name] = {
-                    "name": name,
-                    "dims": dims,  # GGML order: [K, N]
-                    "c_shape": tuple(reversed(dims)),  # C order: [N, K]
-                    "ggml_type": ggml_type,
-                    "data_offset": abs_off,
-                    "n_bytes": n_bytes,
-                }
-
-    def read_numpy(self, name: str) -> np.ndarray:
-        ti = self.tensors[name]
-        gt = int(ti["ggml_type"])
-        with open(self.path, "rb") as f:
-            f.seek(ti["data_offset"])
-            raw = f.read(ti["n_bytes"])
-        if gt == 0:
-            return np.frombuffer(raw, dtype=np.float32).copy().reshape(ti["c_shape"])
-        if gt == 1:
-            return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(ti["c_shape"])
-        if gt == 30:
-            u16 = np.frombuffer(raw, dtype=np.uint16)
-            return (u16.astype(np.uint32) << 16).view(np.float32).copy().reshape(ti["c_shape"])
-        if gt == 26:
-            return np.frombuffer(raw, dtype=np.int32).copy().reshape(ti["c_shape"])
-        raise ValueError(f"read_numpy unsupported for ggml_type={gt} ({name})")
 
 
 def parse_prism_hadamard_contract(meta: dict[str, Any]) -> dict[str, Any]:
@@ -503,6 +328,29 @@ def _shared_init_descriptor(tp: TensorProto) -> dict[str, Any]:
     }
 
 
+def make_packed_init(
+    gr: BonsaiGgufReader, gguf_filename: str, onnx_name: str, gguf_name: str
+) -> tuple[TensorProto, int, int, int]:
+    """Reference a GGUF matrix as packed UINT8 rows without copying the weights."""
+    tensor = gr.tensors[gguf_name]
+    k_dim, n_dim, row_bytes = packed_matrix_layout(gguf_name, tensor)
+    weight = make_ext_init(
+        onnx_name, gguf_filename, tensor["data_offset"], tensor["n_bytes"], TensorProto.UINT8, [n_dim, row_bytes]
+    )
+    return weight, k_dim, n_dim, int(tensor["ggml_type"])
+
+
+def make_embedding_init(
+    gr: BonsaiGgufReader, gguf_filename: str, hidden: int, vocab_size: int
+) -> tuple[TensorProto, int]:
+    weight, k_dim, n_dim, packed_type = make_packed_init(
+        gr, gguf_filename, "model.embed_tokens.weight", "token_embd.weight"
+    )
+    if (k_dim, n_dim) != (hidden, vocab_size):
+        raise ValueError(f"token_embd.weight: expected [{hidden}, {vocab_size}], got [{k_dim}, {n_dim}]")
+    return weight, packed_type
+
+
 def build_cpu_embedding_onnx(
     gr: BonsaiGgufReader,
     hdmd: dict[str, Any],
@@ -513,21 +361,8 @@ def build_cpu_embedding_onnx(
     out_dir: Path,
 ) -> None:
     """Build standalone CPU `embedding.onnx` using GatherPacked + FastWalshHadamard."""
-    emb_w = gr.tensors["token_embd.weight"]
-    packed_type = int(emb_w["ggml_type"])
-    block_elems, block_bytes = GGML_BLOCK_SPECS[packed_type]
-    row_bytes = (hidden // block_elems) * block_bytes
-
-    inits: list[TensorProto] = [
-        make_ext_init(
-            "model.embed_tokens.weight",
-            gguf_filename,
-            emb_w["data_offset"],
-            emb_w["n_bytes"],
-            TensorProto.UINT8,
-            [vocab_size, row_bytes],
-        )
-    ]
+    weight, packed_type = make_embedding_init(gr, gguf_filename, hidden, vocab_size)
+    inits = [weight]
     nodes: list[onnx.NodeProto] = []
     use_inv = "token_embd.weight" in hdmd["inverse_names"]
     gather_out = "/embed/GatherPacked/output_0" if use_inv else "inputs_embeds"
@@ -664,19 +499,6 @@ def build_model_onnx(
             add_init(blob.write_f32(hdmd["signs_by_width"][width], name))
         return name
 
-    def reg_gguf_packed(onnx_name: str, gguf_name: str) -> tuple[str, int, int, int]:
-        ti = gr.tensors[gguf_name]
-        k_dim, n_dim = int(ti["dims"][0]), int(ti["dims"][1])
-        gt = int(ti["ggml_type"])
-        bel, bbytes = GGML_BLOCK_SPECS[gt]
-        rb = (k_dim // bel) * bbytes
-        if rb * n_dim != ti["n_bytes"]:
-            raise ValueError(f"{gguf_name}: byte size mismatch ({rb * n_dim} != {ti['n_bytes']})")
-        init_name = add_init(
-            make_ext_init(onnx_name, gguf_filename, ti["data_offset"], ti["n_bytes"], TensorProto.UINT8, [n_dim, rb])
-        )
-        return init_name, k_dim, n_dim, gt
-
     # Memoize forward Hadamard transforms on identical activation tensors within a graph.
     rotated_cache: dict[tuple[str, int], str] = {}
 
@@ -715,7 +537,8 @@ def build_model_onnx(
         output_dtype: int = 0,
     ) -> None:
         w_onnx = onnx_weight_name or gguf_weight_name
-        w_init, k_dim, n_dim, gt = reg_gguf_packed(w_onnx, gguf_weight_name)
+        weight, k_dim, n_dim, gt = make_packed_init(gr, gguf_filename, w_onnx, gguf_weight_name)
+        w_init = add_init(weight)
         x_mm = maybe_rotate_input(x_in, gguf_weight_name, k_dim, rot_scope or node_name)
         attrs: dict[str, Any] = {"K": k_dim, "N": n_dim, "packed_type": gt}
         if activation_type != "none":
@@ -769,7 +592,8 @@ def build_model_onnx(
         cur_hidden = "inputs_embeds"
     else:
         graph_inputs.append(helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["num_tokens"]))
-        emb_init, emb_k, _, emb_gt = reg_gguf_packed("model.embed_tokens.weight", "token_embd.weight")
+        weight, emb_gt = make_embedding_init(gr, gguf_filename, hidden, vocab_size)
+        emb_init = add_init(weight)
         use_inv = "token_embd.weight" in hdmd["inverse_names"]
         gather_out = "/model/embed_tokens/GatherPacked/output_0" if use_inv else "inputs_embeds"
         nodes.append(
@@ -779,13 +603,13 @@ def build_model_onnx(
                 [gather_out],
                 name="/model/embed_tokens/GatherPacked",
                 domain="com.microsoft",
-                K=emb_k,
+                K=hidden,
                 packed_type=emb_gt,
                 output_dtype=int(io_dtype),
             )
         )
         if use_inv:
-            sign_name = get_sign_init(emb_k)
+            sign_name = get_sign_init(hidden)
             fwht_inputs = [gather_out, "", sign_name] if sign_name else [gather_out]
             nodes.append(
                 helper.make_node(
@@ -1556,7 +1380,8 @@ def build_model_onnx(
         )
 
     lm_onnx_name = "model.embed_tokens.weight" if hdmd["tied_output"] else "output.weight"
-    w_lm, lm_k, lm_n, lm_gt = reg_gguf_packed(lm_onnx_name, output_gguf_name)
+    weight, lm_k, lm_n, lm_gt = make_packed_init(gr, gguf_filename, lm_onnx_name, output_gguf_name)
+    w_lm = add_init(weight)
     lm_mm_in = maybe_rotate_input(lm_in, "output.weight", lm_k, "/lm_head")
     nodes.append(
         helper.make_node(
@@ -1679,17 +1504,6 @@ def build_mtp_onnx(
             add_init(blob.write_f32(hdmd["signs_by_width"][width], name))
         return name
 
-    def reg_gguf_packed(onnx_name: str, gguf_name: str) -> tuple[str, int, int, int]:
-        ti = gr.tensors[gguf_name]
-        k_dim, n_dim = int(ti["dims"][0]), int(ti["dims"][1])
-        gt = int(ti["ggml_type"])
-        bel, bbytes = GGML_BLOCK_SPECS[gt]
-        rb = (k_dim // bel) * bbytes
-        init_name = add_init(
-            make_ext_init(onnx_name, gguf_filename, ti["data_offset"], ti["n_bytes"], TensorProto.UINT8, [n_dim, rb])
-        )
-        return init_name, k_dim, n_dim, gt
-
     rotated_cache: dict[tuple[str, int], str] = {}
 
     def maybe_rotate_input(x_in: str, gguf_weight_name: str, width: int, scope: str) -> str:
@@ -1723,7 +1537,8 @@ def build_mtp_onnx(
         rot_scope: str | None = None,
         activation_type: str = "none",
     ) -> None:
-        w_init, k_dim, n_dim, gt = reg_gguf_packed(gguf_weight_name, gguf_weight_name)
+        weight, k_dim, n_dim, gt = make_packed_init(gr, gguf_filename, gguf_weight_name, gguf_weight_name)
+        w_init = add_init(weight)
         x_mm = maybe_rotate_input(x_in, gguf_weight_name, k_dim, rot_scope or node_name)
         attrs: dict[str, Any] = {"K": k_dim, "N": n_dim, "packed_type": gt}
         if activation_type != "none":
@@ -1760,7 +1575,8 @@ def build_mtp_onnx(
         emb_init = share_target_init("model.embed_tokens.weight")
         emb_gt = int(gr.tensors["token_embd.weight"]["ggml_type"])
     else:
-        emb_init, _, _, emb_gt = reg_gguf_packed("model.embed_tokens.weight", "token_embd.weight")
+        weight, emb_gt = make_embedding_init(gr, gguf_filename, hidden, vocab_size)
+        emb_init = add_init(weight)
 
     use_inv = "token_embd.weight" in hdmd["inverse_names"]
     gather_out = "/model/mtp/embed_tokens/GatherPacked/output_0" if use_inv else "/model/mtp/embed_tokens/output_0"
